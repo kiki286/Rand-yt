@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Random Video Picker</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f5f2,#141414);--card:light-dark(#fff,#1f1f1f);--ink:light-dark(#151515,#eee);--mute:light-dark(#666,#aaa);--line:light-dark(#ddd,#333);--acc:#e0262b}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:640px;margin:0 auto;padding:32px 16px 64px}
+h1{font-size:32px;line-height:1.1;margin:0 0 6px}
+p.sub{color:var(--mute);margin:0 0 24px}
+label{display:block;font-weight:600;font-size:14px;margin:16px 0 6px}
+input,textarea{width:100%;font:16px/1.4 inherit;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Menlo,monospace;font-size:14px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+small{color:var(--mute);font-size:13px}
+button{margin-top:20px;min-height:48px;padding:0 22px;border:0;border-radius:8px;background:var(--acc);color:#fff;font:600 16px inherit;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid #4a8cff;outline-offset:2px}
+#status{margin-top:14px;color:var(--mute);min-height:1.5em}
+#status.err{color:var(--acc)}
+#result{margin-top:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.card img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#000}
+.card div{padding:14px 16px}
+.card a.t{font-size:19px;font-weight:650;color:var(--ink);text-decoration:none;line-height:1.3}
+.card a.t:hover{text-decoration:underline}
+.meta{color:var(--mute);font-size:14px;margin-top:4px}
+.url{font-size:14px;word-break:break-all;margin-top:6px}
+.url a{color:var(--acc)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Random video picker</h1>
+  <p class="sub">Pick a date range and some YouTube channels, then get one random upload from them.</p>
+
+  <form id="f">
+    <label for="key">YouTube Data API key</label>
+    <input id="key" type="password" autocomplete="off" placeholder="AIza…" required>
+    <small>Stays in this browser only. Get one free at console.cloud.google.com → APIs → YouTube Data API v3.</small>
+
+    <label for="chans">Channels (one per line)</label>
+    <textarea id="chans" required placeholder="@veritasium&#10;https://www.youtube.com/@3blue1brown&#10;UCsXVk37bltHxD1rDPwtNM8Q"></textarea>
+    <small>Accepts @handles, channel URLs or channel IDs (UC…).</small>
+
+    <div class="row">
+      <div><label for="from">From</label><input id="from" type="date" required></div>
+      <div><label for="to">To</label><input id="to" type="date" required></div>
+    </div>
+
+    <button id="go" type="submit">Pick a random video</button>
+  </form>
+
+  <div id="status" role="status"></div>
+  <div id="result"></div>
+</main>
+
+<script>
+{
+const API = 'https://www.googleapis.com/youtube/v3/';
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return localStorage.getItem('rvp.'+k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem('rvp.'+k, v) } catch {} }
+};
+const pad = n => String(n).padStart(2,'0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
+
+// Restore inputs / defaults (last 12 months)
+const today = new Date(), yearAgo = new Date(); yearAgo.setFullYear(today.getFullYear()-1);
+$('key').value   = store.get('key')   || '';
+$('chans').value = store.get('chans') || '';
+$('from').value  = store.get('from')  || ymd(yearAgo);
+$('to').value    = store.get('to')    || ymd(today);
+
+const channelCache = new Map();   // input line -> {id, title, uploads}
+const videoCache = new Map();     // uploads playlist + range -> [videos]
+
+function status(msg, err){ const s=$('status'); s.textContent = msg; s.className = err ? 'err' : ''; }
+
+async function api(path, params, key){
+  const u = new URL(API + path);
+  for (const [k,v] of Object.entries({...params, key})) u.searchParams.set(k, v);
+  const r = await fetch(u);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error?.message || `HTTP ${r.status}`);
+  return j;
+}
+
+function parseChannel(line){
+  const s = line.trim();
+  let m;
+  if ((m = s.match(/(UC[\w-]{22})/))) return {id: m[1]};
+  if ((m = s.match(/youtube\.com\/(@[\w.\-%]+)/i))) return {handle: decodeURIComponent(m[1])};
+  if ((m = s.match(/youtube\.com\/(?:c|user)\/([\w.\-]+)/i))) return {user: m[1]};
+  if (s.startsWith('@')) return {handle: s};
+  return {handle: '@' + s};
+}
+
+async function resolveChannel(line, key){
+  if (channelCache.has(line)) return channelCache.get(line);
+  const p = parseChannel(line);
+  const params = {part: 'snippet,contentDetails'};
+  if (p.id) params.id = p.id;
+  else if (p.handle) params.forHandle = p.handle;
+  else params.forUsername = p.user;
+  const j = await api('channels', params, key);
+  const c = j.items?.[0];
+  if (!c) throw new Error(`Channel not found: ${line}`);
+  const info = {id: c.id, title: c.snippet.title, uploads: c.contentDetails.relatedPlaylists.uploads};
+  channelCache.set(line, info);
+  return info;
+}
+
+// Walk the uploads playlist (newest first) and keep videos inside the range.
+async function videosInRange(ch, from, to, key){
+  const ck = `${ch.uploads}|${from}|${to}`;
+  if (videoCache.has(ck)) return videoCache.get(ck);
+  const out = [];
+  let pageToken = '';
+  do {
+    const j = await api('playlistItems', {part: 'snippet,contentDetails', playlistId: ch.uploads, maxResults: 50, ...(pageToken && {pageToken})}, key);
+    let olderCount = 0;
+    for (const it of j.items || []) {
+      const at = it.contentDetails?.videoPublishedAt;
+      if (!at) continue; // private / deleted
+      const t = Date.parse(at);
+      if (t < from) { olderCount++; continue; }
+      if (t > to) continue;
+      out.push({
+        id: it.contentDetails.videoId,
+        title: it.snippet.title,
+        thumb: (it.snippet.thumbnails.maxres || it.snippet.thumbnails.high || it.snippet.thumbnails.medium || it.snippet.thumbnails.default || {}).url,
+        channel: ch.title,
+        date: at
+      });
+    }
+    // Stop once a whole page is older than the range start.
+    if (j.items?.length && olderCount === j.items.length) break;
+    pageToken = j.nextPageToken || '';
+    status(`Scanning ${ch.title}… ${out.length} in range so far`);
+  } while (pageToken);
+  videoCache.set(ck, out);
+  return out;
+}
+
+function show(v){
+  const url = `https://www.youtube.com/watch?v=${v.id}`;
+  const box = $('result'); box.innerHTML = '';
+  const card = document.createElement('div'); card.className = 'card';
+  const a1 = document.createElement('a'); a1.href = url; a1.target = '_blank'; a1.rel = 'noopener';
+  const img = document.createElement('img'); img.src = v.thumb || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`; img.alt = '';
+  a1.append(img);
+  const body = document.createElement('div');
+  const t = document.createElement('a'); t.className = 't'; t.href = url; t.target = '_blank'; t.rel = 'noopener'; t.textContent = v.title;
+  const meta = document.createElement('div'); meta.className = 'meta';
+  meta.textContent = `${v.channel} · ${new Date(v.date).toLocaleDateString()}`;
+  const link = document.createElement('div'); link.className = 'url';
+  const la = document.createElement('a'); la.href = url; la.target = '_blank'; la.rel = 'noopener'; la.textContent = url;
+  link.append(la);
+  body.append(t, meta, link);
+  card.append(a1, body);
+  box.append(card);
+}
+
+$('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const key = $('key').value.trim();
+  const lines = [...new Set($('chans').value.split('\n').map(s => s.trim()).filter(Boolean))];
+  const fromS = $('from').value, toS = $('to').value;
+  ['key','from','to'].forEach(k => store.set(k, $(k).value)); store.set('chans', $('chans').value);
+  // Local-day bounds
+  const [fy,fm,fd] = fromS.split('-').map(Number), [ty,tm,td] = toS.split('-').map(Number);
+  const from = new Date(fy,fm-1,fd).getTime(), to = new Date(ty,tm-1,td,23,59,59,999).getTime();
+  if (!lines.length) return status('Add at least one channel.', true);
+  if (from > to) return status('"From" must be before "To".', true);
+
+  $('go').disabled = true;
+  try {
+    const all = [];
+    for (const line of lines) {
+      status(`Looking up ${line}…`);
+      const ch = await resolveChannel(line, key);
+      all.push(...await videosInRange(ch, from, to, key));
+    }
+    if (!all.length) { $('result').innerHTML = ''; return status('No videos from those channels in that date range.', true); }
+    const v = all[Math.floor(Math.random() * all.length)];
+    show(v);
+    status(`Picked 1 of ${all.length} videos from ${lines.length} channel${lines.length>1?'s':''}. Press again for another.`);
+  } catch (err) {
+    status(err.message, true);
+  } finally {
+    $('go').disabled = false;
+  }
+});
+}
+</script>
+</body>
+</html>
